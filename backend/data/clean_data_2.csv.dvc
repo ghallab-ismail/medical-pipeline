@@ -1,0 +1,5 @@
+outs:
+- md5: 3a4b6317eeb968f937b50fe5208ad1cf
+  size: 25291
+  hash: md5
+  path: clean_data_2.csv
