@@ -65,52 +65,40 @@ class MedicalPipeline:
 
     def __init__(self, url: str):
         self.url = url
-        self.raw_df: Optional[pd.DataFrame] = None
-        self.clean_df: Optional[pd.DataFrame] = None
+        self.raw_dfs: list[pd.DataFrame] = []
+        self.clean_dfs: list[pd.DataFrame] = []
         self.dvc_log: list[str] = []
 
     # ── Stage 1: Scrape ───────────────────────────────────────────────────────
 
-    def scrape(self) -> pd.DataFrame:
-        """Fetch the first wikitable from self.url and return it as a DataFrame."""
-        logger.info("Scraping URL: %s", self.url)
-        response = requests.get(self.url, headers=HEADERS, timeout=TIMEOUT)
-        response.raise_for_status()
+    def scrape(self) -> list[pd.DataFrame]:
+        """Fetch all wikitables from self.url or local UrlStructure and return them."""
+        local_file = REPO_ROOT / "UrlStructure"
+        if local_file.exists():
+            logger.info("Local UrlStructure file found. Using it instead of HTTP request.")
+            with open(local_file, "r", encoding="utf-8") as f:
+                html_content = f.read()
+        else:
+            logger.info("Scraping URL: %s", self.url)
+            response = requests.get(self.url, headers=HEADERS, timeout=TIMEOUT)
+            response.raise_for_status()
+            html_content = response.text
 
-        soup = BeautifulSoup(response.text, "html.parser")
-        table = soup.find("table", {"class": "wikitable"})
-        if table is None:
-            raise ValueError(f"No 'wikitable' found at: {self.url}")
-
-        tables = pd.read_html(io.StringIO(str(table)), flavor="bs4")
+        soup = BeautifulSoup(html_content, "html.parser")
+        tables = soup.find_all("table", {"class": "wikitable"})
         if not tables:
+            raise ValueError(f"No 'wikitable' found at: {self.url} (or local file)")
+
+        for table in tables:
+            parsed = pd.read_html(io.StringIO(str(table)), flavor="bs4")
+            if parsed:
+                self.raw_dfs.append(parsed[0])
+                
+        if not self.raw_dfs:
             raise ValueError("pd.read_html() returned no tables.")
 
-        self.raw_df = tables[0]
-        logger.info("Scraped %d rows × %d cols", *self.raw_df.shape)
-        return self.raw_df
-
-    # ── Stage 2: Detect columns ───────────────────────────────────────────────
-
-    def _detect_columns(self, df: pd.DataFrame) -> tuple[str, str]:
-        """
-        Auto-detect 'Country' and 'Rate' column names tolerating Wikipedia header variations.
-        Returns (country_col, rate_col).
-        """
-        country_col = rate_col = None
-        for col in df.columns:
-            lower = str(col).lower()
-            if country_col is None and "country" in lower:
-                country_col = col
-            if rate_col is None and "rate" in lower:
-                rate_col = col
-
-        if not country_col:
-            raise KeyError(f"No 'Country' column found. Columns: {df.columns.tolist()}")
-        if not rate_col:
-            raise KeyError(f"No 'Rate' column found. Columns: {df.columns.tolist()}")
-
-        return country_col, rate_col
+        logger.info("Scraped %d tables", len(self.raw_dfs))
+        return self.raw_dfs
 
     # ── Stage 3: Clean & Anonymize ────────────────────────────────────────────
 
@@ -135,46 +123,143 @@ class MedicalPipeline:
         numeric = int(digest[:8], 16) % 10_000
         return f"Patient_ID_{numeric:04d}"
 
-    def clean_and_anonymize(self) -> pd.DataFrame:
+    def clean_and_anonymize(self) -> list[pd.DataFrame]:
         """
-        Keep only Country + Rate columns, clean Rate, anonymize Country.
-        Rows with unparseable Rate values are dropped.
+        Flatten MultiIndex columns, keep all columns, anonymize Country, clean rate/number cols.
+        Rows without valid rate data are dropped. Appends to self.clean_dfs.
         """
-        if self.raw_df is None:
+        if not self.raw_dfs:
             raise RuntimeError("scrape() must be called before clean_and_anonymize().")
 
-        country_col, rate_col = self._detect_columns(self.raw_df)
-        logger.info("Columns selected — Country: '%s', Rate: '%s'", country_col, rate_col)
+        for df_raw in self.raw_dfs:
+            df = df_raw.copy()
+            
+            if isinstance(df.columns, pd.MultiIndex):
+                df.columns = [" ".join(col).strip() for col in df.columns.values]
 
-        df = self.raw_df[[country_col, rate_col]].copy()
-        df.columns = ["Country", "Rate"]  # normalise names
+            country_col = next((c for c in df.columns if "country" in c.lower()), None)
+            if not country_col:
+                logger.warning(f"No 'Country' column found. Skipping table. Columns: {df.columns.tolist()}")
+                continue
 
-        # Clean Rate
-        df["Rate"] = df["Rate"].apply(self._clean_rate)
-        dropped = df["Rate"].isna().sum()
-        if dropped:
-            logger.warning("Dropping %d rows with unparseable Rate values.", dropped)
-            df = df.dropna(subset=["Rate"])
-        df["Rate"] = df["Rate"].astype(float)
+            df.rename(columns={country_col: "Country"}, inplace=True)
 
-        # Anonymize Country
-        df["Country"] = df["Country"].astype(str).apply(self._anonymize_country)
+            # Create Anonymized Patient ID as a new column, keeping the original Country name
+            df.insert(0, "Patient ID", df["Country"].astype(str).apply(self._anonymize_country))
 
-        self.clean_df = df.reset_index(drop=True)
-        logger.info("Cleaned DataFrame: %d rows", len(self.clean_df))
-        return self.clean_df
+            # Clean all Rate and Number columns
+            rate_cols = []
+            for col in df.columns:
+                lower = col.lower()
+                if "rate" in lower or "number" in lower:
+                    df[col] = df[col].apply(self._clean_rate)
+                    if "rate" in lower:
+                        rate_cols.append(col)
+
+            # Drop rows where ALL rate columns are NaN
+            if rate_cols:
+                dropped = df[rate_cols].isna().all(axis=1).sum()
+                if dropped:
+                    logger.warning("Dropping %d rows with unparseable Rate values.", dropped)
+                    df = df.dropna(subset=rate_cols, how="all")
+
+            # Make column names clearer for the user
+            rename_map = {
+                "Including NMSC Number": "Total Cases (Inc. Skin Cancer)",
+                "Including NMSC Rate": "Rate per 100k (Inc. Skin Cancer)",
+                "Excluding NMSC Number": "Total Cases (Exc. Skin Cancer)",
+                "Excluding NMSC Rate": "Rate per 100k (Exc. Skin Cancer)",
+            }
+            df.rename(columns=rename_map, inplace=True)
+
+            self.clean_dfs.append(df.reset_index(drop=True))
+            
+        logger.info("Cleaned %d DataFrames", len(self.clean_dfs))
+        return self.clean_dfs
+
+    # ── Stage 3.5: Data Quality Verification (DQV) ────────────────────────────
+
+    def run_dqv(self) -> None:
+        """
+        Automated DQ Checks:
+        1. Missing Value Threshold Check (<15% per feature)
+        2. Duplicate Record Check
+        3. Domain/Type Validity Check (values >= 0)
+        """
+        valid_dfs = []
+        for i, df in enumerate(self.clean_dfs):
+            table_name = f"Table {i+1}"
+            passed = True
+
+            # 1. Duplicate Check
+            if df.duplicated(subset=["Country"]).any():
+                logger.warning("[%s] DQV FAILED: Duplicate countries found.", table_name)
+                passed = False
+
+            # 2. Missing Value Threshold (< 15%)
+            for col in df.columns:
+                missing_pct = df[col].isna().mean()
+                if missing_pct > 0.15:
+                    logger.warning("[%s] DQV FAILED: Column '%s' exceeds 15%% missing values (%.1f%%).", table_name, col, missing_pct * 100)
+                    passed = False
+
+            # 3. Domain Validity (Rates must be >= 0)
+            numeric_cols = df.select_dtypes(include=["number"]).columns
+            for col in numeric_cols:
+                if (df[col] < 0).any():
+                    logger.warning("[%s] DQV FAILED: Negative values found in '%s'.", table_name, col)
+                    passed = False
+
+            if passed:
+                logger.info("[%s] DQV PASSED.", table_name)
+                valid_dfs.append(df)
+            else:
+                logger.error("[%s] Table rejected due to DQV failures.", table_name)
+
+        if not valid_dfs:
+            raise ValueError("All tables failed Data Quality Verification.")
+        
+        self.clean_dfs = valid_dfs
+
+    # ── Stage 3.8: Data Transformation ────────────────────────────────────────
+
+    def transform_data(self) -> None:
+        """
+        Scaling/normalization step:
+        Applies Min-Max scaling to numerical rate columns.
+        """
+        for df in self.clean_dfs:
+            numeric_cols = df.select_dtypes(include=["number"]).columns
+            for col in numeric_cols:
+                min_val = df[col].min()
+                max_val = df[col].max()
+                # Avoid division by zero
+                if max_val > min_val:
+                    # Create a scaled feature
+                    scaled_col_name = f"{col} (Scaled)"
+                    df[scaled_col_name] = (df[col] - min_val) / (max_val - min_val)
+                    # Round for display
+                    df[scaled_col_name] = df[scaled_col_name].round(4)
+        
+        logger.info("Data Transformation (Scaling) completed.")
 
     # ── Stage 4: Save ─────────────────────────────────────────────────────────
 
-    def save(self, output_path: Path = OUTPUT_CSV) -> Path:
-        """Persist the cleaned DataFrame to CSV, creating directories as needed."""
-        if self.clean_df is None:
+    def save(self, output_path: Path = OUTPUT_CSV) -> list[Path]:
+        """Persist the cleaned DataFrames to CSV, creating directories as needed."""
+        if not self.clean_dfs:
             raise RuntimeError("clean_and_anonymize() must be called before save().")
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        self.clean_df.to_csv(output_path, index=False, encoding="utf-8")
-        logger.info("Saved cleaned data → %s", output_path)
-        return output_path
+        saved_paths = []
+        base = output_path.parent / output_path.stem
+        ext = output_path.suffix
+        for i, df in enumerate(self.clean_dfs):
+            path = base.parent / f"{base.name}_{i+1}{ext}"
+            df.to_csv(path, index=False, encoding="utf-8")
+            saved_paths.append(path)
+            logger.info("Saved cleaned data → %s", path)
+        return saved_paths
 
     # ── Stage 5: DVC Tracking ─────────────────────────────────────────────────
 
@@ -211,24 +296,25 @@ class MedicalPipeline:
 
         return output
 
-    def dvc_track(self, csv_path: Path = OUTPUT_CSV) -> list[str]:
+    def dvc_track(self, csv_paths: list[Path]) -> list[str]:
         """
         Run DVC add + git add via subprocess.
         Paths passed to DVC/git are relative to the repo root.
         """
-        # Make the path relative to repo root for portability
-        try:
-            rel_csv = csv_path.relative_to(REPO_ROOT)
-        except ValueError:
-            rel_csv = csv_path  # fallback to absolute if outside tree
+        for csv_path in csv_paths:
+            # Make the path relative to repo root for portability
+            try:
+                rel_csv = csv_path.relative_to(REPO_ROOT)
+            except ValueError:
+                rel_csv = csv_path  # fallback to absolute if outside tree
 
-        rel_dvc = Path(str(rel_csv) + ".dvc")
+            rel_dvc = Path(str(rel_csv) + ".dvc")
 
-        self._run_cmd(["dvc", "add", str(rel_csv)])
-        self._run_cmd(["git", "add", str(rel_dvc)])
-        # Also stage the auto-generated .gitignore inside the data dir
-        gitignore = rel_csv.parent / ".gitignore"
-        self._run_cmd(["git", "add", str(gitignore)])
+            self._run_cmd(["dvc", "add", str(rel_csv)])
+            self._run_cmd(["git", "add", str(rel_dvc)])
+            # Also stage the auto-generated .gitignore inside the data dir
+            gitignore = rel_csv.parent / ".gitignore"
+            self._run_cmd(["git", "add", str(gitignore)])
 
         return self.dvc_log
 
@@ -241,24 +327,28 @@ class MedicalPipeline:
         {
             "status":  "success" | "error",
             "message": str,
-            "data":    list[dict],   # first 10 rows as JSON-serialisable records
+            "data":    list[dict],
             "dvc_log": list[str],
         }
         """
         try:
             self.scrape()
             self.clean_and_anonymize()
-            csv_path = self.save()
-            self.dvc_track(csv_path)
+            self.run_dqv()
+            self.transform_data()
+            csv_paths = self.save()
+            self.dvc_track(csv_paths)
 
-            preview = self.clean_df.head(10).to_dict(orient="records")
+            preview = [{"title": f"Table {i+1}", "rows": df.to_dict(orient="records")} for i, df in enumerate(self.clean_dfs)]
+            total_records = sum(len(df) for df in self.clean_dfs)
             return {
                 "status": "success",
                 "message": (
                     f"Pipeline completed successfully. "
-                    f"{len(self.clean_df)} records processed."
+                    f"{total_records} records processed across {len(self.clean_dfs)} tables."
                 ),
                 "data": preview,
+                "total_records": total_records,
                 "dvc_log": self.dvc_log,
             }
 

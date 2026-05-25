@@ -63,27 +63,41 @@ def scrape(url: str = DEFAULT_URL, output_path: str = RAW_OUTPUT_PATH) -> pd.Dat
 
     soup = BeautifulSoup(response.text, "html.parser")
 
-    # Locate the first wikitable on the page
-    table = soup.find("table", {"class": "wikitable"})
-    if table is None:
+    # Locate all wikitables on the page
+    wikitables = soup.find_all("table", {"class": "wikitable"})
+    if not wikitables:
         raise ValueError(f"No 'wikitable' found on: {url}")
 
-    # Parse all tables and take the first one that contains our target columns
-    tables = pd.read_html(io.StringIO(str(table)), flavor="bs4")
-    if not tables:
-        raise ValueError("pd.read_html returned no tables.")
-
-    df = tables[0]
-    logger.info("Scraped table shape: %s", df.shape)
-    logger.info("Columns: %s", df.columns.tolist())
-
+    dfs = []
     # Ensure output directory exists
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    base, ext = os.path.splitext(output_path)
 
-    df.to_csv(output_path, index=False, encoding="utf-8")
-    logger.info("Raw data saved → %s", output_path)
+    for i, table in enumerate(wikitables):
+        # Parse all tables within this wikitable and take the first one
+        tables = pd.read_html(io.StringIO(str(table)), flavor="bs4")
+        if not tables:
+            continue
+            
+        df = tables[0]
+        dfs.append(df)
+        logger.info("Scraped table %d shape: %s", i + 1, df.shape)
+        logger.info("Columns: %s", df.columns.tolist())
 
-    return df
+        # Save the first table to the default output_path for backward compatibility
+        # and all tables to their respective indexed filenames
+        if i == 0:
+            out_file = output_path
+        else:
+            out_file = f"{base}_{i+1}{ext}"
+            
+        df.to_csv(out_file, index=False, encoding="utf-8")
+        logger.info("Raw data saved → %s", out_file)
+
+    if not dfs:
+        raise ValueError("pd.read_html returned no tables for any wikitable.")
+
+    return dfs
 
 
 # ── CLI entry-point ───────────────────────────────────────────────────────────

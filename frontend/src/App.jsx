@@ -135,6 +135,8 @@ export default function App() {
   const [stages, setStages] = useState({
     Scraping: "idle",
     "Clean & Anonymize": "idle",
+    "DQ Verification": "idle",
+    "Data Transform": "idle",
     "DVC Versioning": "idle",
   });
 
@@ -142,6 +144,8 @@ export default function App() {
     setStages({
       Scraping: "idle",
       "Clean & Anonymize": "idle",
+      "DQ Verification": "idle",
+      "Data Transform": "idle",
       "DVC Versioning": "idle",
     });
 
@@ -149,16 +153,28 @@ export default function App() {
   const animateStages = async () => {
     const delay = (ms) => new Promise((r) => setTimeout(r, ms));
     setStages((s) => ({ ...s, Scraping: "active" }));
-    await delay(900);
+    await delay(700);
     setStages((s) => ({
       ...s,
       Scraping: "done",
       "Clean & Anonymize": "active",
     }));
-    await delay(700);
+    await delay(500);
     setStages((s) => ({
       ...s,
       "Clean & Anonymize": "done",
+      "DQ Verification": "active",
+    }));
+    await delay(400);
+    setStages((s) => ({
+      ...s,
+      "DQ Verification": "done",
+      "Data Transform": "active",
+    }));
+    await delay(400);
+    setStages((s) => ({
+      ...s,
+      "Data Transform": "done",
       "DVC Versioning": "active",
     }));
   };
@@ -191,7 +207,7 @@ export default function App() {
 
       const data = await response.json();
       setResult(data);
-      setStages({ Scraping: "done", "Clean & Anonymize": "done", "DVC Versioning": "done" });
+      setStages({ Scraping: "done", "Clean & Anonymize": "done", "DQ Verification": "done", "Data Transform": "done", "DVC Versioning": "done" });
     } catch (err) {
       setError(err.message ?? "An unexpected error occurred.");
       setStages((s) => {
@@ -207,7 +223,15 @@ export default function App() {
   // Download handler — convert preview rows to a CSV blob
   const handleDownload = () => {
     if (!result?.data) return;
-    const csv = toCSV(result.data);
+    
+    // Check if result.data is our new format (array of {title, rows}) or old format
+    let csv = "";
+    if (Array.isArray(result.data) && result.data[0]?.title) {
+      csv = result.data.map(t => `${t.title}\n${toCSV(t.rows)}`).join('\n\n');
+    } else {
+      csv = toCSV(result.data);
+    }
+    
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
     const blobUrl = URL.createObjectURL(blob);
     const link = document.createElement("a");
@@ -314,7 +338,7 @@ export default function App() {
                   ✅ {result.message}
                 </p>
                 <p className="mt-0.5 text-xs text-slate-500">
-                  Showing {result.total_records} records (preview of first 10)
+                  Total of {result.total_records} records processed
                 </p>
               </div>
               <button
@@ -351,11 +375,24 @@ export default function App() {
             </div>
 
             {/* Data table */}
-            <div>
-              <h3 className="mb-3 text-sm font-semibold uppercase tracking-widest text-slate-500">
-                Cleaned &amp; Anonymized Data Preview
-              </h3>
-              <DataTable rows={result.data} />
+            <div className="space-y-8">
+              {Array.isArray(result.data) && result.data[0]?.title ? (
+                result.data.map((table, idx) => (
+                  <div key={idx}>
+                    <h3 className="mb-3 text-sm font-semibold uppercase tracking-widest text-slate-500">
+                      {table.title} Preview
+                    </h3>
+                    <DataTable rows={table.rows} />
+                  </div>
+                ))
+              ) : (
+                <div>
+                  <h3 className="mb-3 text-sm font-semibold uppercase tracking-widest text-slate-500">
+                    Cleaned &amp; Anonymized Data Preview
+                  </h3>
+                  <DataTable rows={result.data} />
+                </div>
+              )}
             </div>
 
             {/* DVC log */}
